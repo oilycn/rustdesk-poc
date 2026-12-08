@@ -374,7 +374,10 @@ jobs:
   build-macos:
     name: build-macos (aarch64)
     needs: [generate-bridge]
-    runs-on: macos-14
+    # macos-15 is what official 1.5.3 uses for the arm64 macOS job;
+    # macos-14 was rejected by the runner allocator
+    # ("The configuration 'macos-14-arm64-us-default' is not supported").
+    runs-on: macos-15
     steps:
       - name: Checkout wrapper repo (patch files)
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
