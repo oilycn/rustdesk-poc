@@ -7,6 +7,8 @@
 // - Refined, compact 1-tier device cards with high-contrast OS icon badges
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,11 +16,10 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
-enum _DeviceTab { recent, favorites, lan, all }
+enum _DeviceTab { recent, favorites, lan }
 
 class UuHomeView extends StatefulWidget {
   final Widget assistHeader;
@@ -43,6 +44,8 @@ class UuHomeView extends StatefulWidget {
 class _UuHomeViewState extends State<UuHomeView> {
   _DeviceTab _tab = _DeviceTab.recent;
   final IDTextEditingController _idController = IDTextEditingController();
+  List<Peer> _relayPeers = [];
+  bool _syncingRelay = false;
 
   void _recentListener() => _onPeersChanged(gFFI.recentPeersModel);
   void _favListener() => _onPeersChanged(gFFI.favoritePeersModel);
@@ -58,6 +61,7 @@ class _UuHomeViewState extends State<UuHomeView> {
       bind.mainLoadRecentPeers();
       bind.mainLoadFavPeers();
       bind.mainLoadLanPeers();
+      _syncRelayPeers();
       if (_idController.text.isEmpty) {
         bind.mainGetLastRemoteId().then((lastRemoteId) {
           if (mounted && _idController.text.isEmpty && lastRemoteId.isNotEmpty) {
@@ -79,11 +83,17 @@ class _UuHomeViewState extends State<UuHomeView> {
 
   List<Peer> get _recentDevices {
     final favs = gFFI.favoritePeersModel.peers;
-    final favIds = favs.map((p) => p.id).toSet();
-    return [
-      ...favs,
-      ...gFFI.recentPeersModel.peers.where((p) => !favIds.contains(p.id)),
-    ];
+    final recents = gFFI.recentPeersModel.peers;
+    final selfId = gFFI.serverModel.serverId.text.replaceAll(' ', '').trim();
+    final seen = <String>{};
+    final merged = <Peer>[];
+    for (final p in [...favs, ...recents, ..._relayPeers]) {
+      if (p.id.isEmpty || p.id == selfId) continue;
+      if (seen.add(p.id)) {
+        merged.add(p);
+      }
+    }
+    return merged;
   }
 
   List<Peer> get _currentTabDevices {
@@ -94,9 +104,203 @@ class _UuHomeViewState extends State<UuHomeView> {
         return gFFI.favoritePeersModel.peers;
       case _DeviceTab.lan:
         return gFFI.lanPeersModel.peers;
-      case _DeviceTab.all:
-        return const [];
     }
+  }
+
+  String _extractHost(String server) {
+    final trimmed = server.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return Uri.tryParse(trimmed)?.host ?? '';
+    }
+    final colonIdx = trimmed.indexOf(':');
+    return colonIdx > 0 ? trimmed.substring(0, colonIdx) : trimmed;
+  }
+
+  Future<void> _syncRelayPeers({bool showFeedback = false}) async {
+    if (_syncingRelay) return;
+    final hostRaw =
+        (await bind.mainGetOption(key: 'custom-rendezvous-server')).trim();
+    final apiRaw = (await bind.mainGetOption(key: 'api-server')).trim();
+    final key = (await bind.mainGetOption(key: 'key')).trim();
+    if (key.isEmpty || (hostRaw.isEmpty && apiRaw.isEmpty)) {
+      if (showFeedback) {
+        showToast(translate('请先导入中继服务器配置'));
+      }
+      return;
+    }
+    final Uri uri;
+    if (apiRaw.isNotEmpty &&
+        (apiRaw.startsWith('http://') || apiRaw.startsWith('https://'))) {
+      final base = apiRaw.endsWith('/')
+          ? apiRaw.substring(0, apiRaw.length - 1)
+          : apiRaw;
+      uri = Uri.parse('$base/api/peers');
+    } else {
+      final host = _extractHost(hostRaw);
+      if (host.isEmpty) return;
+      uri = Uri.parse('http://$host:21114/api/peers');
+    }
+
+    if (mounted) setState(() => _syncingRelay = true);
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      final req = await client.getUrl(uri);
+      req.headers.set('X-Relay-Key', key);
+      final resp = await req.close().timeout(const Duration(seconds: 5));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(body);
+        final list = (decoded is Map && decoded['peers'] is List)
+            ? decoded['peers'] as List
+            : const [];
+        final peers = <Peer>[];
+        for (final item in list) {
+          if (item is! Map) continue;
+          final id = (item['id'] ?? '').toString().trim();
+          final ip = (item['ip'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          peers.add(Peer(
+            id: id,
+            username: '',
+            hostname: ip,
+            alias: '',
+            platform: '',
+            tags: [],
+            hash: '',
+            password: '',
+            forceAlwaysRelay: false,
+            rdpPort: '',
+            rdpUsername: '',
+            loginName: '',
+            device_group_name: '',
+            note: '',
+          ));
+        }
+        if (mounted) {
+          setState(() => _relayPeers = peers);
+        }
+        final allIds = _recentDevices.map((p) => p.id).toList();
+        if (allIds.isNotEmpty) {
+          bind.queryOnlines(ids: allIds);
+        }
+        if (showFeedback) {
+          showToast('已同步 ${peers.length} 台服务器设备');
+        }
+      } else if (showFeedback) {
+        showToast('同步失败 (HTTP ${resp.statusCode})');
+      }
+    } catch (_) {
+      if (showFeedback) {
+        showToast('无法连接中继设备接口 (${uri.host}:${uri.port})');
+      }
+    } finally {
+      client?.close(force: true);
+      if (mounted) setState(() => _syncingRelay = false);
+    }
+  }
+
+  Future<void> _showImportRelayDialog() async {
+    final controller = TextEditingController();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          title: Row(
+            children: [
+              Icon(Icons.vpn_key_rounded, size: 19, color: MyTheme.accent),
+              const SizedBox(width: 8),
+              const Text('导入中继凭证并同步设备', style: TextStyle(fontSize: 15.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '粘贴 RustDesk 中继服务器导出的配置字符串，将自动保存中继配置并拉取该服务器下的全部设备。',
+                  style: TextStyle(fontSize: 12.5, color: _mutedText(ctx)),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: controller,
+                  maxLines: 3,
+                  style: const TextStyle(fontSize: 12.5, fontFamily: 'WorkSans'),
+                  decoration: InputDecoration(
+                    hintText: '粘贴中继配置文本...',
+                    filled: true,
+                    fillColor: isDark
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFFF8FAFC),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide(color: _cardBorder(ctx)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                final data = await Clipboard.getData(Clipboard.kTextPlain);
+                if (data?.text != null && data!.text!.isNotEmpty) {
+                  controller.text = data.text!.trim();
+                }
+              },
+              child: const Text('从剪贴板粘贴'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(translate('Cancel')),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: MyTheme.accent,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: () async {
+                final raw = controller.text.trim();
+                if (raw.isEmpty) return;
+                try {
+                  final cfg = ServerConfig.decode(raw);
+                  if (cfg.idServer.isEmpty && cfg.relayServer.isEmpty) {
+                    showToast('配置文本无效');
+                    return;
+                  }
+                  await bind.mainSetOption(
+                      key: 'custom-rendezvous-server', value: cfg.idServer);
+                  await bind.mainSetOption(
+                      key: 'relay-server', value: cfg.relayServer);
+                  if (cfg.apiServer.isNotEmpty) {
+                    await bind.mainSetOption(
+                        key: 'api-server', value: cfg.apiServer);
+                  }
+                  await bind.mainSetOption(key: 'key', value: cfg.key);
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                  showToast('已导入中继配置，正在同步设备...');
+                  await _syncRelayPeers(showFeedback: true);
+                } catch (_) {
+                  showToast('配置文本格式不正确');
+                }
+              },
+              child: const Text('导入并同步'),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
   }
 
   void _onPeersChanged(Peers model) {
@@ -143,11 +347,7 @@ class _UuHomeViewState extends State<UuHomeView> {
       color: _surfaceBg(context),
       child: Column(
         children: [
-          Expanded(
-            child: _tab == _DeviceTab.all
-                ? _buildFullManageView(context)
-                : _buildHomeCanvas(context),
-          ),
+          Expanded(child: _buildHomeCanvas(context)),
           Divider(height: 1, color: _cardBorder(context)),
           Container(
             color: _cardBg(context),
@@ -155,22 +355,6 @@ class _UuHomeViewState extends State<UuHomeView> {
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildFullManageView(BuildContext context) {
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
-          child: Row(
-            children: [
-              _buildTabBar(context),
-            ],
-          ),
-        ),
-        const Expanded(child: ConnectionPage()),
-      ],
     );
   }
 
@@ -241,6 +425,29 @@ class _UuHomeViewState extends State<UuHomeView> {
                       ),
                     ),
                   const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 0),
+                      minimumSize: const Size(0, 30),
+                      side: BorderSide(color: _cardBorder(context)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                    onPressed: _showImportRelayDialog,
+                    icon: Icon(Icons.vpn_key_rounded,
+                        size: 14, color: MyTheme.accent),
+                    label: Text(
+                      _syncingRelay ? '同步中...' : '中继凭证',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: MyTheme.accent,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
                   IconButton(
                     tooltip: translate('刷新'),
                     iconSize: 18,
@@ -250,6 +457,7 @@ class _UuHomeViewState extends State<UuHomeView> {
                       bind.mainLoadRecentPeers();
                       bind.mainLoadFavPeers();
                       bind.mainLoadLanPeers();
+                      _syncRelayPeers(showFeedback: true);
                       if (_recentDevices.isNotEmpty) {
                         bind.queryOnlines(
                             ids: _recentDevices.map((p) => p.id).toList());
@@ -470,7 +678,6 @@ class _UuHomeViewState extends State<UuHomeView> {
           _tabPill(context, _DeviceTab.recent, translate('最近')),
           _tabPill(context, _DeviceTab.favorites, translate('收藏')),
           _tabPill(context, _DeviceTab.lan, translate('局域网')),
-          _tabPill(context, _DeviceTab.all, translate('管理')),
         ],
       ),
     );
