@@ -9,16 +9,23 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 
 ## 补丁内容
 
-一句话：给 RustDesk 加对称 NAT **端口预测打洞**——被控端为对称 NAT 时不再直接放弃
-打洞改走中继，控制端按预测步长向对端 NAT 端口喷洒 UDP 探测包，并放宽对称场景的
-连接超时。本构建为**零配置版**：`enable-port-prediction` 以及 UDP 打洞 / IPv6 打洞 /
-WebRTC 三个传输开关**默认全部开启**（含自建服务器场景），装上即生效；只有显式在
-配置里设为 `'N'` 才关闭。补丁文件在 `patch/` 下，共 4 个：
+一句话：
+1. **完整 NAT 打洞增强**：
+   - 零配置默认开启 `enable-udp-punch`、`enable-ipv6-punch`、`enable-webrtc`、`enable-port-prediction`（自建 hbbs 同样生效，仅显式设为 `'N'` 才关闭）；
+   - **未连接态 UDP 打洞 + 双向端口预测 + 动态锁端口**：控制端与被控端在打洞握手期间保持 `UdpSocket` 未连接，使用 `send_to` 分批向预测端口（`+1..+128` 与 `-1..-16`）发送真正的 `PUNCH_PROBE` 包，并用 `recv_from` 接收对端任意映射端口发来的合法探测/回包，锁定真实对端端口后再 `connect()` 交给 `KcpStream`，完整支持 **Cone ↔ Cone**、**Cone ↔ Symmetric（双向）** 与 **顺序分配 Symmetric ↔ Symmetric**；
+   - 放宽双端对称 NAT 场景的打洞超时窗口（默认 5 秒），避免过早回落中继。
+2. **CrossDesk 风格桌面 UI**：
+   - 清爽冰蓝浅色 / 深石板暗色主题 + 科技蓝主色（`#2563EB`）；
+   - 主页采用 CrossDesk 经典的「左本机桌面 + 右远程连接」双栏布局；
+   - 新增「桌面墙（DeskHub）」多设备网格卡片视图，支持在线状态徽章与一键连接/文件传输/终端。
 
-- `patch/src/common.rs`（NAT 端口步长采样）
-- `patch/src/client.rs`（预测端口喷洒、超时放宽）
-- `patch/src/rendezvous_mediator.rs`（对称闸门放行）
+补丁文件在 `patch/` 下：
+
+- `patch/src/common.rs`（`punch_udp_predicted` 未连接态双向预测打洞、NAT 步长采样、默认开关）
+- `patch/src/client.rs`（控制端未连接态预测打洞、超时放宽）
+- `patch/src/rendezvous_mediator.rs`（被控端对称闸门放行、未连接态反向预测监听）
 - `patch/libs/base/src/config/keys.rs`（选项键登记）
+- `patch/flutter/lib/common.dart` & `patch/flutter/lib/desktop/pages/uu_home_page.dart`（CrossDesk 主题配色与桌面墙布局）
 
 设计与实测方法见主文档 `DESIGN.md` §6（在交付方的工作区 `rustdesk-poc/` 下）。
 

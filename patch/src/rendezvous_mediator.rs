@@ -1206,8 +1206,16 @@ impl RendezvousMediator {
         };
         if ph.udp_port > 0 {
             peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
-                .await?;
+            let spray = port_prediction && symmetric;
+            let max_time = if spray {
+                Duration::from_millis(crate::get_port_prediction_timeout_ms())
+            } else {
+                Duration::from_secs(3)
+            };
+            self.punch_udp_hole_with_opts(
+                peer_addr, server, msg_punch, meta, slot_udp, spray, max_time,
+            )
+            .await?;
             return Ok(());
         }
         if !ph.webrtc_sdp_offer.is_empty() {
@@ -1265,6 +1273,28 @@ impl RendezvousMediator {
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
     ) -> ResultType<()> {
+        self.punch_udp_hole_with_opts(
+            peer_addr,
+            server,
+            msg_punch,
+            meta,
+            slot,
+            false,
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    async fn punch_udp_hole_with_opts(
+        &self,
+        peer_addr: SocketAddr,
+        server: ServerPtr,
+        msg_punch: PunchHoleSent,
+        meta: ConnectionMeta,
+        slot: Option<PunchSlot>,
+        spray: bool,
+        max_time: Duration,
+    ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
@@ -1291,13 +1321,15 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(
+        udp_nat_listen_predicted(
             socket_cloned.clone(),
             peer_addr,
             peer_addr,
             server,
             meta,
             slot,
+            spray,
+            max_time,
         )
         .await?;
         Ok(())
@@ -1535,6 +1567,45 @@ async fn start_ipv6(
         return local_addr_v6;
     }
     Default::default()
+}
+
+async fn udp_nat_listen_predicted(
+    socket: Arc<tokio::net::UdpSocket>,
+    peer_addr: SocketAddr,
+    peer_addr_v4: SocketAddr,
+    server: ServerPtr,
+    meta: ConnectionMeta,
+    slot: PunchSlot,
+    spray: bool,
+    max_time: Duration,
+) -> ResultType<()> {
+    let tm = Instant::now();
+    let socket_cloned = socket.clone();
+    let func = async {
+        // Keep socket unconnected during punch so symmetric-NAT peers whose
+        // external port shifted from `peer_addr.port()` are not dropped by the
+        // kernel. `punch_udp_predicted` connects `socket` to the actual peer
+        // address once the handshake succeeds.
+        let init_packet =
+            crate::punch_udp_predicted(socket.clone(), peer_addr, true, spray, max_time).await?;
+        let stream = crate::kcp_stream::KcpStream::accept(
+            socket,
+            Duration::from_millis(CONNECT_TIMEOUT as _),
+            init_packet,
+        )
+        .await?;
+        drop(slot);
+        crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
+        Ok(())
+    };
+    func.await.map_err(|e: anyhow::Error| {
+        anyhow::anyhow!(
+            "Stop listening (predicted) on {:?} for remote {peer_addr} with KCP, {:?} elapsed: {e}",
+            socket_cloned.local_addr(),
+            tm.elapsed()
+        )
+    })?;
+    Ok(())
 }
 
 async fn udp_nat_listen(

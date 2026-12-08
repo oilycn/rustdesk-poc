@@ -3078,6 +3078,186 @@ pub async fn punch_udp(
     }
 }
 
+/// Build prioritized predicted destination ports around `base` for symmetric
+/// NAT hole punching:
+/// 1. Near positive offsets (`+1..=+16`) — most sequential allocators hit here first.
+/// 2. Near negative offsets (`-1..=-8`) — decrementing allocators / jitter.
+/// 3. Wider positive offsets (`+17..=+128`) — higher concurrency or step > 1.
+/// 4. Wider negative offsets (`-9..=-16`).
+fn build_predicted_addrs(peer_addr: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+    let base = peer_addr.port() as i32;
+    let mut offsets: Vec<i32> = Vec::with_capacity(144);
+    offsets.extend(1..=16);
+    offsets.extend((-8..=-1).rev());
+    offsets.extend(17..=128);
+    offsets.extend((-16..=-9).rev());
+
+    let mut addrs = Vec::with_capacity(offsets.len());
+    for delta in offsets {
+        let port = base + delta;
+        if (1..=u16::MAX as i32).contains(&port) {
+            let mut addr = peer_addr;
+            addr.set_port(port as u16);
+            addrs.push(addr);
+        }
+    }
+    addrs
+}
+
+/// Unconnected UDP hole-punching with bidirectional symmetric-NAT port
+/// prediction and dynamic source-port locking.
+///
+/// Unlike `punch_udp` (which requires `socket.connect(peer_addr)` beforehand
+/// and therefore drops packets whose source port shifted on a symmetric NAT),
+/// this keeps `socket` unconnected throughout the handshake:
+/// - Sends real `PUNCH_PROBE` packets to `peer_addr`, and when `spray` is true
+///   sends paced batches across predicted ports around `peer_addr.port()`.
+/// - Receives via `recv_from`, accepting packets from `peer_addr.ip()` on any
+///   source port so Cone ↔ Symmetric and Sequential-Symmetric ↔ Symmetric both
+///   work.
+/// - Immediately locks onto the first responding `src_addr`, stops spraying,
+///   and calls `socket.connect(src_addr)` right before returning so `KcpStream`
+///   binds to the actual working 4-tuple.
+pub async fn punch_udp_predicted(
+    socket: Arc<UdpSocket>,
+    peer_addr: std::net::SocketAddr,
+    listen: bool,
+    spray: bool,
+    max_time: Duration,
+) -> ResultType<Option<bytes::BytesMut>> {
+    let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
+    let probe = punch_packet(&PUNCH_PROBE, tid);
+    let mut data = [0u8; 1500];
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let spray_addrs = if spray {
+        build_predicted_addrs(peer_addr)
+    } else {
+        Vec::new()
+    };
+    const BATCH_SIZE: usize = 24;
+    let mut spray_cursor: usize = 0;
+
+    let mut retry_interval = Duration::from_millis(20);
+    let max_interval = if spray {
+        Duration::from_millis(120)
+    } else {
+        Duration::from_millis(200)
+    };
+    let mut probes_sent = 0u32;
+    let mut probes_seen = 0u32;
+    let mut acked = false;
+    let mut recv_errors = 0u32;
+    let mut locked_peer: Option<std::net::SocketAddr> = None;
+
+    // Initial probe to the hbbs-observed address plus first predicted batch.
+    socket.send_to(&probe, peer_addr).await.ok();
+    probes_sent += 1;
+    if !spray_addrs.is_empty() {
+        let count = BATCH_SIZE.min(spray_addrs.len());
+        for _ in 0..count {
+            let target = spray_addrs[spray_cursor];
+            spray_cursor = (spray_cursor + 1) % spray_addrs.len();
+            if socket.send_to(&probe, target).await.is_ok() {
+                probes_sent += 1;
+            }
+        }
+        log::info!(
+            "UDP predicted punch started: base={}, listen={}, spray_pool={}, max_time={:?}",
+            peer_addr,
+            listen,
+            spray_addrs.len(),
+            max_time
+        );
+    }
+
+    let tm = Instant::now();
+    let deadline = tm + max_time;
+    let mut next_probe = tm + retry_interval;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!(
+                    "UDP predicted punch timed out (base={peer_addr}, locked={locked_peer:?}), {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed"
+                );
+            }
+            _ = tokio::time::sleep_until(next_probe) => {
+                if let Some(target) = locked_peer {
+                    socket.send_to(&probe, target).await.ok();
+                    probes_sent += 1;
+                } else {
+                    socket.send_to(&probe, peer_addr).await.ok();
+                    probes_sent += 1;
+                    if !spray_addrs.is_empty() {
+                        let count = BATCH_SIZE.min(spray_addrs.len());
+                        for _ in 0..count {
+                            let target = spray_addrs[spray_cursor];
+                            spray_cursor = (spray_cursor + 1) % spray_addrs.len();
+                            if socket.send_to(&probe, target).await.is_ok() {
+                                probes_sent += 1;
+                            }
+                        }
+                    }
+                }
+                retry_interval = std::cmp::min(retry_interval.mul_f64(1.4), max_interval);
+                next_probe = Instant::now() + retry_interval;
+            }
+            res = socket.recv_from(&mut data) => match res {
+                Err(e) => {
+                    recv_errors += 1;
+                    if recv_errors == 1 {
+                        log::debug!("UDP predicted punch recv_from error (treated as loss): {e}");
+                    }
+                    hbb_common::sleep(0.01).await;
+                }
+                Ok((n, src_addr)) => {
+                    // Only accept packets from the expected peer IP (blocks stale
+                    // hbbs/STUN replies or unrelated traffic).
+                    if src_addr.ip() != peer_addr.ip() {
+                        continue;
+                    }
+                    let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    if ack == Some(tid) {
+                        locked_peer = Some(src_addr);
+                        if !listen {
+                            log::info!(
+                                "UDP predicted punch confirmed: base={peer_addr} -> actual={src_addr} in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed()
+                            );
+                            socket.connect(src_addr).await?;
+                            return Ok(None);
+                        }
+                        acked = true;
+                    } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                        if locked_peer != Some(src_addr) {
+                            log::info!(
+                                "UDP predicted punch locked peer port: base={peer_addr} -> actual={src_addr}"
+                            );
+                            locked_peer = Some(src_addr);
+                        }
+                        probes_seen += 1;
+                        socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), src_addr).await.ok();
+                        // Immediately probe back on the discovered port so the peer
+                        // can ACK without waiting for the next timer tick.
+                        if !acked {
+                            socket.send_to(&probe, src_addr).await.ok();
+                            probes_sent += 1;
+                        }
+                    } else if ack.is_none() && n > 0 {
+                        log::info!(
+                            "UDP predicted punch confirmed by {n} bytes of peer data from {src_addr} (base={peer_addr}) in {:?}, {probes_sent} probes sent",
+                            tm.elapsed()
+                        );
+                        socket.connect(src_addr).await?;
+                        return Ok(Some(bytes::BytesMut::from(&data[..n])));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn test_ipv6_sync() {
     #[tokio::main(flavor = "current_thread")]
     async fn func() {

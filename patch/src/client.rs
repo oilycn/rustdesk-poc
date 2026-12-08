@@ -1031,29 +1031,12 @@ impl Client {
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
-                                if let Some(s) = s {
-                                    // Port-prediction PoC: before the socket is
-                                    // connected to the one port hbbs observed,
-                                    // probe the ports a sequential symmetric NAT
-                                    // is likely to assign the peer's punch
-                                    // socket next. Must run pre-connect: a
-                                    // connected UDP socket can only send to its
-                                    // peer.
-                                    if crate::get_port_prediction_enabled()
-                                        && peer_nat_type == NatType::SYMMETRIC
-                                    {
-                                        // GitHub-build variant: stock hbb_common
-                                        // cannot carry the peer's sampled step,
-                                        // so always spray with a step of 1 (the
-                                        // sequential allocation this targets).
-                                        log::info!(
-                                            "port prediction: nat_port_step unavailable on stock hbb_common, falling back to step 1"
-                                        );
-                                        spray_predicted_ports(&s, peer_addr, 1).await;
-                                    }
-                                    allow_err!(s.connect(peer_addr).await);
-                                    udp.0 = Some(s);
-                                }
+                                // Keep the IPv4 UDP socket unconnected here:
+                                // `udp_nat_connect_predicted` performs
+                                // unconnected probing/spraying and locks +
+                                // `connect()`s to the peer's actual NAT port
+                                // once a valid probe/ACK arrives.
+                                udp.0 = s;
                             }
                             let s = ipv6.0.take();
                             if !ph.socket_addr_v6.is_empty() && s.is_some() {
@@ -1474,6 +1457,10 @@ impl Client {
                         }
                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
                         connect_timeout = MIN;
+                        if !is_local && crate::get_port_prediction_enabled() {
+                            connect_timeout =
+                                connect_timeout.max(crate::get_port_prediction_timeout_ms());
+                        }
                     }
                 }
                 if connect_timeout == 0 {
@@ -1502,10 +1489,15 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            let spray = !is_local
+                && crate::get_port_prediction_enabled()
+                && (peer_nat_type == NatType::SYMMETRIC
+                    || my_nat_type == NatType::SYMMETRIC as i32);
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                        udp_nat_connect_predicted(udp_socket_nat, peer, spray, connect_timeout)
+                            .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -5594,32 +5586,27 @@ async fn test_udp_uat(
     Ok(())
 }
 
-// Port-prediction PoC: probe the ports a sequential symmetric NAT is most
-// likely to assign the peer's punch socket after the one hbbs observed
-// (`peer_addr`). Each empty datagram creates a mapping on this side and
-// knocks on the peer's NAT; the peer's KCP listener ignores non-KCP
-// datagrams, so a miss costs nothing. Capped so one connection attempt can
-// never turn into a scan.
-async fn spray_predicted_ports(socket: &Arc<UdpSocket>, peer_addr: SocketAddr, step: u32) {
-    const MAX_SPRAY_PORTS: u32 = 128;
-    let base = peer_addr.port() as u32;
-    let mut sent = 0u32;
-    for i in 1..=MAX_SPRAY_PORTS {
-        let Some(port) = base.checked_add(step * i).filter(|p| *p <= u16::MAX as u32) else {
-            break;
-        };
-        let mut addr = peer_addr;
-        addr.set_port(port as u16);
-        if socket.send_to(&[], addr).await.is_ok() {
-            sent += 1;
-        }
-    }
-    log::info!(
-        "port prediction: sprayed {} predicted ports from base {} step {}",
-        sent,
-        base,
-        step
-    );
+#[inline]
+async fn udp_nat_connect_predicted(
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    spray: bool,
+    ms_timeout: u64,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    let max_time = Duration::from_millis(ms_timeout.max(3000));
+    crate::punch_udp_predicted(socket.clone(), peer_addr, false, spray, max_time)
+        .await
+        .map_err(|err| {
+            log::debug!("{err}");
+            anyhow!(err)
+        })?;
+    let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
+        .await
+        .map_err(|err| {
+            log::debug!("{err}");
+            anyhow!(err)
+        })?;
+    Ok((res.1, Some(res.0), "UDP"))
 }
 
 #[inline]
