@@ -321,15 +321,17 @@ jobs:
       # Adapted from official third-party-RustDeskTempTopMostWindow.yml:
       # build WindowInjection.dll and place it into the ./rustdesk dist folder,
       # like the official download-artifact step does.
+      # NOTE: msbuild must run in the default shell (pwsh), like the official
+      # third-party workflow — in a Git Bash step msbuild is not on PATH
+      # (observed: "msbuild: command not found", exit 127).
       - name: Build RustDeskTempTopMostWindow
-        shell: bash
         working-directory: rustdesk
         run: |
           git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
-          pushd RustDeskTempTopMostWindow
+          cd RustDeskTempTopMostWindow
           git checkout ecd8d6a139eee76845ea66423fb739af450fda90
           msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
-          popd
+          cd ..
           cp ./RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll ./rustdesk/
 
       - name: Build self-extracted executable
