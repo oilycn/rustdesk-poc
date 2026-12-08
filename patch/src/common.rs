@@ -1400,11 +1400,11 @@ pub fn get_webrtc_enabled() -> bool {
     )
 }
 
-// Port-prediction PoC. Unlike the other `enable-*` punch options this one
-// must default to off: `option2bool` treats an unset `enable-*` value as
-// true, so read the raw option and require an explicit "Y".
+// Port-prediction PoC, zero-config build: default to on. Read the raw
+// option (not `option2bool`, whose `enable-*` semantics we mirror here
+// explicitly): unset or "Y" enables, only an explicit "N" disables.
 pub fn get_port_prediction_enabled() -> bool {
-    get_local_option(keys::OPTION_ENABLE_PORT_PREDICTION) == "Y"
+    get_local_option(keys::OPTION_ENABLE_PORT_PREDICTION) != "N"
 }
 
 pub fn get_port_prediction_timeout_ms() -> u64 {
@@ -1427,10 +1427,12 @@ pub fn get_local_option(key: &str) -> String {
         || key == keys::OPTION_ENABLE_IPV6_PUNCH
         || key == keys::OPTION_ENABLE_WEBRTC
     {
+        // Zero-config PoC build: default these punch transports to on even
+        // on self-hosted servers (upstream forces "N" here when the
+        // rendezvous server is not public). An explicit "N" in the config
+        // still disables; this only changes the unset default.
         if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
-                return "N".to_owned();
-            }
+            return "Y".to_owned();
         }
     }
     if key == "lang" && (v == "pt" || v == "br") {

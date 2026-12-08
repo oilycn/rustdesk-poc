@@ -11,8 +11,9 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 
 一句话：给 RustDesk 加对称 NAT **端口预测打洞**——被控端为对称 NAT 时不再直接放弃
 打洞改走中继，控制端按预测步长向对端 NAT 端口喷洒 UDP 探测包，并放宽对称场景的
-连接超时。全部逻辑挂在新开关 `enable-port-prediction` 后面，**默认关闭**，关时行为
-与原版 1.5.3 一致。补丁文件在 `patch/` 下，共 4 个：
+连接超时。本构建为**零配置版**：`enable-port-prediction` 以及 UDP 打洞 / IPv6 打洞 /
+WebRTC 三个传输开关**默认全部开启**（含自建服务器场景），装上即生效；只有显式在
+配置里设为 `'N'` 才关闭。补丁文件在 `patch/` 下，共 4 个：
 
 - `patch/src/common.rs`（NAT 端口步长采样）
 - `patch/src/client.rs`（预测端口喷洒、超时放宽）
@@ -26,7 +27,7 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 - **push 到 `main` 分支自动触发**；或
 - 仓库 **Actions** 页 → 选择 “Build RustDesk 1.5.3 (port-prediction)” → **Run workflow** 手动触发。
 
-两个 job 并行跑：`build-windows`（windows-2022）和 `build-macos`（macos-14），
+两个 job 并行跑：`build-windows`（windows-2022）和 `build-macos`（macos-15），
 另有一个前置的 `generate-bridge` job 生成 flutter-rust-bridge 文件（改编自官方 bridge.yml）。
 
 ## 产物在哪下载
@@ -35,22 +36,26 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 
 - `rustdesk-port-prediction-windows-x86_64` — 内含
   `rustdesk-1.5.3-x86_64.exe`（自解压便携/安装版）和 `rustdesk-1.5.3-x86_64.msi`
-- `rustdesk-port-prediction-macos-aarch64` — 内含 `rustdesk-1.5.3-aarch64.dmg`（未签名）
+- `rustdesk-port-prediction-macos-aarch64` — 内含 `rustdesk-1.5.3-aarch64.dmg`（未签名；
+  盘内除 `RustDesk.app` 外还有 `first-run.command` 一键修复脚本和 `说明.txt`）
 
-## 启用开关
+## 安装与启用（零配置）
 
-两端都要装带补丁的版本，并在本地配置 `RustDesk_local.toml` 里把以下四项设为 `'Y'`
-后**完全重启** RustDesk：
+两端都装带补丁的版本即可，**不需要改任何配置文件**：四个打洞开关
+（`enable-udp-punch`、`enable-ipv6-punch`、`enable-webrtc`、`enable-port-prediction`）
+默认全开。只有想关掉某项的人，才需要在本地配置 `RustDesk_local.toml` 里把对应项
+显式设为 `'N'` 并重启 RustDesk。
 
-```toml
-enable-udp-punch = 'Y'
-enable-ipv6-punch = 'Y'
-enable-webrtc = 'Y'
-enable-port-prediction = 'Y'
-```
+**macOS 安装**（包未签名，首次打开要多走一步）：
 
-细节（配置文件位置、日志判读点）见主说明 `README-BUILD.md`（同样在交付方工作区
-`rustdesk-poc/` 下），这里不重复。
+1. 把 `RustDesk.app` 拖到「应用程序」；
+2. 双击 dmg 里的 **`first-run.command`**（它会去隔离标记、统一临时签名并打开应用；
+   若双击被 Gatekeeper 拦下，改用右键 →「打开」）；
+3. 按提示去「系统设置 → 隐私与安全性」给 RustDesk 开启**屏幕录制**和**辅助功能**
+   授权，然后彻底退出 RustDesk 再重开一次。
+
+细节（含日志判读点）见主说明 `README-BUILD.md`（在交付方工作区 `rustdesk-poc/` 下），
+这里不重复。
 
 ## 已知限制
 
