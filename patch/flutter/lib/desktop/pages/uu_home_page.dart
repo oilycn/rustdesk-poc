@@ -1,11 +1,10 @@
-// CrossDesk-inspired home layout for the desktop main window.
+// Minimal CrossDesk-inspired single-canvas desktop home layout.
 //
-// Keeps the `UuHomeView` entry point and constructor signature used by
-// `desktop_home_page.dart`, while presenting a clean CrossDesk-style UI:
-// - Soft ice-blue light theme / slate dark theme with tech-blue accent
-// - Two-column "Local Desktop + Remote Connect" workspace on the home view
-// - "DeskHub" (桌面墙) multi-device grid with online badges & one-click actions
-// - Compact sidebar for quick navigation (Remote / DeskHub / Favorites / LAN / All)
+// Design goals:
+// - Zero redundant left sidebar (top tab bar already has Home / Settings)
+// - Compact, crisp two-column top bar: Local Desktop (ID/Password) + Connect
+// - Unified bottom device area with clean segmented tabs (Recent / Favorites / LAN / All)
+// - Refined, compact 1-tier device cards with high-contrast OS icon badges
 
 import 'dart:async';
 
@@ -13,17 +12,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
-import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
-import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
-import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:get/get.dart';
 
-enum _HomeSection { remote, deskhub, device, favorites, lan, all }
+enum _DeviceTab { recent, favorites, lan, all }
 
 class UuHomeView extends StatefulWidget {
   final Widget assistHeader;
@@ -46,10 +41,7 @@ class UuHomeView extends StatefulWidget {
 }
 
 class _UuHomeViewState extends State<UuHomeView> {
-  _HomeSection _section = _HomeSection.remote;
-  String? _selectedPeerId;
-  bool _recentExpanded = true;
-
+  _DeviceTab _tab = _DeviceTab.recent;
   final IDTextEditingController _idController = IDTextEditingController();
 
   void _recentListener() => _onPeersChanged(gFFI.recentPeersModel);
@@ -85,8 +77,7 @@ class _UuHomeViewState extends State<UuHomeView> {
     super.dispose();
   }
 
-  /// Favorites first, then recent sessions that are not already favorites.
-  List<Peer> get _devices {
+  List<Peer> get _recentDevices {
     final favs = gFFI.favoritePeersModel.peers;
     final favIds = favs.map((p) => p.id).toSet();
     return [
@@ -95,23 +86,25 @@ class _UuHomeViewState extends State<UuHomeView> {
     ];
   }
 
-  Peer? get _selectedPeer {
-    for (final peer in _devices) {
-      if (peer.id == _selectedPeerId) return peer;
+  List<Peer> get _currentTabDevices {
+    switch (_tab) {
+      case _DeviceTab.recent:
+        return _recentDevices;
+      case _DeviceTab.favorites:
+        return gFFI.favoritePeersModel.peers;
+      case _DeviceTab.lan:
+        return gFFI.lanPeersModel.peers;
+      case _DeviceTab.all:
+        return const [];
     }
-    return null;
   }
 
   void _onPeersChanged(Peers model) {
     if (!mounted) return;
     if (model.event == UpdateEvent.load) {
-      final devices = _devices;
+      final devices = _recentDevices;
       if (devices.isNotEmpty) {
         bind.queryOnlines(ids: devices.map((p) => p.id).toList());
-      }
-      if (_selectedPeerId != null &&
-          !devices.any((p) => p.id == _selectedPeerId)) {
-        _selectedPeerId = devices.isEmpty ? null : devices.first.id;
       }
     }
     setState(() {});
@@ -126,12 +119,7 @@ class _UuHomeViewState extends State<UuHomeView> {
 
   Color _surfaceBg(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return isDark ? const Color(0xFF111827) : const Color(0xFFEDF4FC);
-  }
-
-  Color _sidebarBg(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return isDark ? const Color(0xFF0F172A) : const Color(0xFFF6FAFF);
+    return isDark ? const Color(0xFF0F172A) : const Color(0xFFF3F7FC);
   }
 
   Color _cardBg(BuildContext context) {
@@ -141,7 +129,7 @@ class _UuHomeViewState extends State<UuHomeView> {
 
   Color _cardBorder(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return isDark ? const Color(0xFF334155) : const Color(0xFFD8E4F2);
+    return isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
   }
 
   Color _mutedText(BuildContext context) {
@@ -151,353 +139,15 @@ class _UuHomeViewState extends State<UuHomeView> {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildSidebar(context),
-        VerticalDivider(width: 1, color: _cardBorder(context)),
-        Expanded(child: _buildMain(context)),
-      ],
-    );
-  }
-
-  // ---------------------------------------------------------------- sidebar
-
-  Widget _buildSidebar(BuildContext context) {
-    final devices = _devices;
-    return Container(
-      width: 224,
-      color: _sidebarBg(context),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
-            child: Row(
-              children: [
-                Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
-                    ),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Icon(Icons.desktop_windows_rounded,
-                      size: 17, color: Colors.white),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        translate('远程桌面'),
-                        style: const TextStyle(
-                            fontSize: 14.5, fontWeight: FontWeight.w700),
-                      ),
-                      Text(
-                        'P2P Direct Ready',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          color: MyTheme.accent.withOpacity(0.85),
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Divider(height: 1, color: _cardBorder(context).withOpacity(0.7)),
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _navRow(
-                    context,
-                    icon: Icons.bolt_rounded,
-                    title: translate('远程控制'),
-                    selected: _section == _HomeSection.remote,
-                    onTap: () =>
-                        setState(() => _section = _HomeSection.remote),
-                  ),
-                  _navRow(
-                    context,
-                    icon: Icons.grid_view_rounded,
-                    title: translate('桌面墙'),
-                    trailingCount: devices.length,
-                    selected: _section == _HomeSection.deskhub,
-                    onTap: () =>
-                        setState(() => _section = _HomeSection.deskhub),
-                  ),
-                  _navRow(
-                    context,
-                    icon: Icons.star_outline_rounded,
-                    title: translate('收藏设备'),
-                    selected: _section == _HomeSection.favorites,
-                    onTap: () =>
-                        setState(() => _section = _HomeSection.favorites),
-                  ),
-                  _navRow(
-                    context,
-                    icon: Icons.radar_rounded,
-                    title: translate('局域网发现'),
-                    selected: _section == _HomeSection.lan,
-                    onTap: () => setState(() => _section = _HomeSection.lan),
-                  ),
-                  _navRow(
-                    context,
-                    icon: Icons.storage_rounded,
-                    title: translate('全部设备'),
-                    selected: _section == _HomeSection.all,
-                    onTap: () => setState(() => _section = _HomeSection.all),
-                  ),
-                  if (devices.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    _groupHeader(
-                      context,
-                      title: translate('快捷设备'),
-                      expanded: _recentExpanded,
-                      onTap: () =>
-                          setState(() => _recentExpanded = !_recentExpanded),
-                    ),
-                    if (_recentExpanded)
-                      ...devices.take(12).map((peer) => _deviceRow(context, peer)),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          if (widget.sidebarFooter != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: widget.sidebarFooter!,
-            ),
-          Divider(height: 1, color: _cardBorder(context).withOpacity(0.7)),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: _navRow(
-              context,
-              icon: Icons.settings_outlined,
-              title: translate('Settings'),
-              selected: false,
-              onTap: DesktopTabPage.onAddSetting,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _groupHeader(
-    BuildContext context, {
-    required String title,
-    required bool expanded,
-    required VoidCallback onTap,
-  }) {
-    final muted = _mutedText(context);
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 12, 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                title,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: muted,
-                  letterSpacing: 0.3,
-                ),
-              ),
-            ),
-            Icon(
-              expanded ? Icons.expand_less : Icons.expand_more,
-              size: 16,
-              color: muted,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _deviceRow(BuildContext context, Peer peer) {
-    final selected =
-        _section == _HomeSection.device && peer.id == _selectedPeerId;
-    return _sidebarRowShell(
-      context,
-      selected: selected,
-      onTap: () => setState(() {
-        _selectedPeerId = peer.id;
-        _section = _HomeSection.device;
-      }),
-      child: Row(
-        children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: peer.online
-                  ? const Color(0xFF22C55E)
-                  : const Color(0xFF94A3B8),
-            ),
-          ),
-          const SizedBox(width: 8),
-          getPlatformImage(peer.platform, size: 18),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              _peerName(peer),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                color: selected ? MyTheme.accent : null,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _navRow(
-    BuildContext context, {
-    required IconData icon,
-    required String title,
-    required bool selected,
-    required VoidCallback onTap,
-    int? trailingCount,
-  }) {
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    return _sidebarRowShell(
-      context,
-      selected: selected,
-      onTap: onTap,
-      child: Row(
-        children: [
-          Icon(
-            icon,
-            size: 18,
-            color: selected ? MyTheme.accent : _mutedText(context),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                color: selected ? MyTheme.accent : textColor,
-              ),
-            ),
-          ),
-          if (trailingCount != null && trailingCount > 0)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-              decoration: BoxDecoration(
-                color: selected
-                    ? MyTheme.accent.withOpacity(0.15)
-                    : _cardBorder(context).withOpacity(0.5),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '$trailingCount',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: selected ? MyTheme.accent : _mutedText(context),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _sidebarRowShell(
-    BuildContext context, {
-    required bool selected,
-    required VoidCallback onTap,
-    required Widget child,
-  }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: selected
-                ? (isDark
-                    ? MyTheme.accent.withOpacity(0.18)
-                    : const Color(0xFFE0ECFF))
-                : null,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: child,
-        ),
-      ),
-    );
-  }
-
-  // ------------------------------------------------------------------- main
-
-  Widget _buildMain(BuildContext context) {
-    final Widget page;
-    switch (_section) {
-      case _HomeSection.remote:
-        page = _buildRemoteWorkspace(context);
-        break;
-      case _HomeSection.deskhub:
-        page = _buildDeskHubPage(context);
-        break;
-      case _HomeSection.device:
-        final peer = _selectedPeer;
-        page = peer == null
-            ? _buildRemoteWorkspace(context)
-            : _buildDeviceDetail(context, peer);
-        break;
-      case _HomeSection.favorites:
-        page = _buildPeersPage(
-          context,
-          title: translate('收藏设备'),
-          child: FavoritePeersView(),
-        );
-        break;
-      case _HomeSection.lan:
-        page = _buildPeersPage(
-          context,
-          title: translate('局域网发现'),
-          child: DiscoveredPeersView(),
-        );
-        break;
-      case _HomeSection.all:
-        return Container(
-          color: Theme.of(context).scaffoldBackgroundColor,
-          child: const ConnectionPage(),
-        );
-    }
     return Container(
       color: _surfaceBg(context),
       child: Column(
         children: [
-          Expanded(child: page),
+          Expanded(
+            child: _tab == _DeviceTab.all
+                ? _buildFullManageView(context)
+                : _buildHomeCanvas(context),
+          ),
           Divider(height: 1, color: _cardBorder(context)),
           Container(
             color: _cardBg(context),
@@ -508,105 +158,127 @@ class _UuHomeViewState extends State<UuHomeView> {
     );
   }
 
-  Widget _buildPeersPage(BuildContext context,
-      {required String title, required Widget child}) {
+  Widget _buildFullManageView(BuildContext context) {
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 10),
-          child: Text(title,
-              style:
-                  const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+          child: Row(
+            children: [
+              _buildTabBar(context),
+            ],
+          ),
         ),
-        Expanded(child: child),
+        const Expanded(child: ConnectionPage()),
       ],
     );
   }
 
-  // ------------------------------------------------ CrossDesk Remote Workspace
+  Widget _buildHomeCanvas(BuildContext context) {
+    final devices = _currentTabDevices;
+    final onlineCount = devices.where((p) => p.online).length;
 
-  Widget _buildRemoteWorkspace(BuildContext context) {
-    final devices = _devices;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          widget.assistHeader,
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final twoCol = constraints.maxWidth >= 700;
-              final localCard = _buildLocalDesktopCard(context);
-              final remoteCard = _buildConnectCard(context);
-              if (twoCol) {
-                return IntrinsicHeight(
-                  child: Row(
+      padding: const EdgeInsets.fromLTRB(22, 16, 22, 20),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1080),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              widget.assistHeader,
+              // Compact two-column top workspace
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final twoCol = constraints.maxWidth >= 660;
+                  final localCard = _buildLocalCard(context);
+                  final remoteCard = _buildRemoteConnectCard(context);
+                  if (twoCol) {
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(flex: 11, child: localCard),
+                          const SizedBox(width: 14),
+                          Expanded(flex: 12, child: remoteCard),
+                        ],
+                      ),
+                    );
+                  }
+                  return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: localCard),
-                      const SizedBox(width: 16),
-                      Expanded(child: remoteCard),
+                      localCard,
+                      const SizedBox(height: 12),
+                      remoteCard,
                     ],
-                  ),
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+                  );
+                },
+              ),
+              // Slim service / update strip (now single-line, subtle)
+              widget.helpCards,
+              const SizedBox(height: 18),
+              // Unified segmented tab bar + online summary + refresh
+              Row(
                 children: [
-                  localCard,
-                  const SizedBox(height: 14),
-                  remoteCard,
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 16),
-          widget.helpCards,
-          if (devices.isNotEmpty) ...[
-            const SizedBox(height: 22),
-            Row(
-              children: [
-                Text(
-                  translate('最近连接'),
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w700),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: () =>
-                      setState(() => _section = _HomeSection.deskhub),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        translate('进入桌面墙'),
-                        style: TextStyle(
-                            fontSize: 13,
-                            color: MyTheme.accent,
-                            fontWeight: FontWeight.w600),
+                  _buildTabBar(context),
+                  const Spacer(),
+                  if (devices.isNotEmpty)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 9, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF22C55E).withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(999),
                       ),
-                      Icon(Icons.chevron_right_rounded,
-                          size: 18, color: MyTheme.accent),
-                    ],
+                      child: Text(
+                        '$onlineCount/${devices.length} ${translate('在线')}',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF16A34A),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 6),
+                  IconButton(
+                    tooltip: translate('刷新'),
+                    iconSize: 18,
+                    visualDensity: VisualDensity.compact,
+                    color: _mutedText(context),
+                    onPressed: () {
+                      bind.mainLoadRecentPeers();
+                      bind.mainLoadFavPeers();
+                      bind.mainLoadLanPeers();
+                      if (_recentDevices.isNotEmpty) {
+                        bind.queryOnlines(
+                            ids: _recentDevices.map((p) => p.id).toList());
+                      }
+                    },
+                    icon: const Icon(Icons.refresh_rounded),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            _buildDeskHubGrid(context, devices.take(6).toList()),
-          ],
-        ],
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (devices.isEmpty)
+                _buildEmptyState(context)
+              else
+                _buildDeviceGrid(context, devices),
+            ],
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildLocalDesktopCard(BuildContext context) {
+  // ------------------------------------------------ Top Cards (Compact)
+
+  Widget _buildLocalCard(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
         color: _cardBg(context),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: _cardBorder(context)),
       ),
       child: Column(
@@ -614,20 +286,12 @@ class _UuHomeViewState extends State<UuHomeView> {
         children: [
           Row(
             children: [
-              Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: MyTheme.accent.withOpacity(0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(Icons.computer_rounded,
-                    size: 18, color: MyTheme.accent),
-              ),
-              const SizedBox(width: 10),
+              Icon(Icons.laptop_mac_rounded, size: 16, color: MyTheme.accent),
+              const SizedBox(width: 7),
               Text(
-                translate('本机桌面'),
+                translate('本机设备'),
                 style:
-                    const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700),
+                    const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
               ),
             ],
           ),
@@ -639,12 +303,13 @@ class _UuHomeViewState extends State<UuHomeView> {
     );
   }
 
-  Widget _buildConnectCard(BuildContext context) {
+  Widget _buildRemoteConnectCard(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
-      padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
         color: _cardBg(context),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: _cardBorder(context)),
       ),
       child: Column(
@@ -656,20 +321,17 @@ class _UuHomeViewState extends State<UuHomeView> {
             children: [
               Row(
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF10B981).withOpacity(0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Icon(Icons.cast_connected_rounded,
-                        size: 18, color: Color(0xFF10B981)),
+                  const Icon(Icons.cast_connected_rounded,
+                      size: 16, color: Color(0xFF10B981)),
+                  const SizedBox(width: 7),
+                  Text(
+                    translate('控制远程桌面'),
+                    style: const TextStyle(
+                        fontSize: 13.5, fontWeight: FontWeight.w600),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(child: getConnectionPageTitle(context, false)),
                 ],
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 10),
               TextField(
                 controller: _idController,
                 autocorrect: false,
@@ -677,28 +339,33 @@ class _UuHomeViewState extends State<UuHomeView> {
                 keyboardType: TextInputType.visiblePassword,
                 style: const TextStyle(
                     fontFamily: 'WorkSans',
-                    fontSize: 21,
+                    fontSize: 19,
                     fontWeight: FontWeight.w600,
-                    height: 1.4),
+                    height: 1.35),
                 maxLines: 1,
                 cursorColor: MyTheme.accent,
                 decoration: InputDecoration(
                   filled: true,
-                  fillColor: _surfaceBg(context).withOpacity(0.65),
+                  fillColor:
+                      isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC),
                   counterText: '',
                   hintText: translate('Enter Remote ID'),
+                  hintStyle: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w400,
+                      color: _mutedText(context)),
                   contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                   border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                     borderSide: BorderSide(color: _cardBorder(context)),
                   ),
                   enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                     borderSide: BorderSide(color: _cardBorder(context)),
                   ),
                   focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                     borderSide: BorderSide(color: MyTheme.accent, width: 1.5),
                   ),
                 ),
@@ -708,41 +375,44 @@ class _UuHomeViewState extends State<UuHomeView> {
             ],
           ),
           Padding(
-            padding: const EdgeInsets.only(top: 18),
+            padding: const EdgeInsets.only(top: 12),
             child: Row(
               children: [
                 Expanded(
                   child: SizedBox(
-                    height: 44,
+                    height: 40,
                     child: ElevatedButton.icon(
                       style: ElevatedButton.styleFrom(
                         backgroundColor: MyTheme.accent,
                         foregroundColor: Colors.white,
                         elevation: 0,
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(10),
                         ),
                         textStyle: const TextStyle(
-                            fontSize: 15, fontWeight: FontWeight.w600),
+                            fontSize: 14, fontWeight: FontWeight.w600),
                       ),
                       onPressed: _onConnect,
-                      icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                      icon: const Icon(Icons.arrow_forward_rounded, size: 17),
                       label: Text(translate('Connect')),
                     ),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Container(
-                  height: 44,
-                  width: 44,
+                  height: 40,
+                  width: 40,
                   decoration: BoxDecoration(
-                    color: _surfaceBg(context).withOpacity(0.7),
+                    color: isDark
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFFF8FAFC),
                     border: Border.all(color: _cardBorder(context)),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                   ),
                   child: PopupMenuButton<String>(
                     tooltip: translate('More'),
-                    icon: const Icon(Icons.more_horiz_rounded, size: 20),
+                    icon: const Icon(Icons.more_horiz_rounded, size: 18),
+                    padding: EdgeInsets.zero,
                     onSelected: (value) {
                       switch (value) {
                         case 'file':
@@ -784,97 +454,99 @@ class _UuHomeViewState extends State<UuHomeView> {
     );
   }
 
-  // ------------------------------------------------ CrossDesk DeskHub (桌面墙)
+  // ------------------------------------------------ Segmented Tab Bar
 
-  Widget _buildDeskHubPage(BuildContext context) {
-    final devices = _devices;
-    final onlineCount = devices.where((p) => p.online).length;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _buildTabBar(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE5EDF7),
+        borderRadius: BorderRadius.circular(9),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              Text(
-                translate('桌面墙'),
-                style:
-                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(width: 10),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                decoration: BoxDecoration(
-                  color: MyTheme.accent.withOpacity(0.12),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  '$onlineCount / ${devices.length} ${translate('在线')}',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: MyTheme.accent,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10)),
-                ),
-                onPressed: () {
-                  bind.mainLoadRecentPeers();
-                  bind.mainLoadFavPeers();
-                  if (devices.isNotEmpty) {
-                    bind.queryOnlines(ids: devices.map((p) => p.id).toList());
-                  }
-                },
-                icon: const Icon(Icons.refresh_rounded, size: 16),
-                label: Text(translate('刷新')),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (devices.isEmpty)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 64),
-              decoration: BoxDecoration(
-                color: _cardBg(context),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: _cardBorder(context)),
-              ),
-              child: Column(
-                children: [
-                  Icon(Icons.desktop_access_disabled_rounded,
-                      size: 44, color: _mutedText(context)),
-                  const SizedBox(height: 12),
-                  Text(
-                    translate('暂无设备，点击「远程控制」发起首次连接'),
-                    style: TextStyle(fontSize: 14, color: _mutedText(context)),
-                  ),
-                ],
-              ),
-            )
-          else
-            _buildDeskHubGrid(context, devices),
+          _tabPill(context, _DeviceTab.recent, translate('最近')),
+          _tabPill(context, _DeviceTab.favorites, translate('收藏')),
+          _tabPill(context, _DeviceTab.lan, translate('局域网')),
+          _tabPill(context, _DeviceTab.all, translate('管理')),
         ],
       ),
     );
   }
 
-  Widget _buildDeskHubGrid(BuildContext context, List<Peer> devices) {
+  Widget _tabPill(BuildContext context, _DeviceTab tab, String label) {
+    final selected = _tab == tab;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      borderRadius: BorderRadius.circular(7),
+      onTap: () => setState(() => _tab = tab),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5),
+        decoration: BoxDecoration(
+          color: selected
+              ? (isDark ? const Color(0xFF334155) : Colors.white)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+          boxShadow: selected && !isDark
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.05),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  )
+                ]
+              : null,
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected
+                ? (isDark ? Colors.white : const Color(0xFF0F172A))
+                : _mutedText(context),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------ Compact Device Cards
+
+  Widget _buildEmptyState(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 42),
+      decoration: BoxDecoration(
+        color: _cardBg(context),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _cardBorder(context)),
+      ),
+      child: Column(
+        children: [
+          Icon(Icons.devices_other_rounded,
+              size: 32, color: _mutedText(context).withOpacity(0.6)),
+          const SizedBox(height: 8),
+          Text(
+            translate('暂无设备记录'),
+            style: TextStyle(fontSize: 13, color: _mutedText(context)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDeviceGrid(BuildContext context, List<Peer> devices) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
-        final cols = width >= 960
+        final cols = width >= 920
             ? 3
-            : width >= 580
+            : width >= 560
                 ? 2
                 : 1;
-        const spacing = 14.0;
+        const spacing = 10.0;
         final itemWidth = (width - spacing * (cols - 1)) / cols;
         return Wrap(
           spacing: spacing,
@@ -882,7 +554,7 @@ class _UuHomeViewState extends State<UuHomeView> {
           children: devices
               .map((peer) => SizedBox(
                     width: itemWidth,
-                    child: _buildDeskHubCard(context, peer),
+                    child: _buildCompactDeviceCard(context, peer),
                   ))
               .toList(),
         );
@@ -890,341 +562,127 @@ class _UuHomeViewState extends State<UuHomeView> {
     );
   }
 
-  Widget _buildDeskHubCard(BuildContext context, Peer peer) {
+  Widget _buildCompactDeviceCard(BuildContext context, Peer peer) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      decoration: BoxDecoration(
-        color: _cardBg(context),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: _cardBorder(context)),
+    return Material(
+      color: _cardBg(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: _cardBorder(context)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-            onTap: () => connect(context, peer.id),
-            child: Container(
-              height: 92,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                borderRadius:
-                    const BorderRadius.vertical(top: Radius.circular(13)),
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: peer.online
-                      ? (isDark
-                          ? [const Color(0xFF1E3A8A), const Color(0xFF1E293B)]
-                          : [const Color(0xFFDBEAFE), const Color(0xFFEFF6FF)])
-                      : (isDark
-                          ? [const Color(0xFF1F2937), const Color(0xFF111827)]
-                          : [const Color(0xFFF1F5F9), const Color(0xFFF8FAFC)]),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => connect(context, peer.id),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              // High-contrast OS icon badge with corner online dot
+              Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  Row(
-                    children: [
-                      getPlatformImage(peer.platform, size: 22),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _peerName(peer),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 14.5, fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      _onlineBadge(peer.online),
-                    ],
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: peer.online
+                          ? const Color(0xFF2563EB)
+                          : (isDark
+                              ? const Color(0xFF334155)
+                              : const Color(0xFF94A3B8)),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Center(
+                      child: getPlatformImage(peer.platform, size: 19),
+                    ),
                   ),
-                  Row(
-                    children: [
-                      Text(
-                        formatID(peer.id),
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontFamily: 'WorkSans',
-                          color: _mutedText(context),
-                          fontWeight: FontWeight.w500,
+                  Positioned(
+                    right: -2,
+                    bottom: -2,
+                    child: Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: peer.online
+                            ? const Color(0xFF22C55E)
+                            : const Color(0xFFCBD5E1),
+                        border: Border.all(
+                          color: _cardBg(context),
+                          width: 1.8,
                         ),
                       ),
-                      const Spacer(),
-                      Icon(
-                        Icons.arrow_forward_rounded,
-                        size: 16,
-                        color: peer.online ? MyTheme.accent : _mutedText(context),
-                      ),
-                    ],
+                    ),
                   ),
                 ],
               ),
-            ),
-          ),
-          Divider(height: 1, color: _cardBorder(context)),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Row(
-              children: [
-                TextButton.icon(
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    minimumSize: const Size(0, 32),
-                  ),
-                  onPressed: () => connect(context, peer.id),
-                  icon: Icon(Icons.play_arrow_rounded,
-                      size: 16, color: MyTheme.accent),
-                  label: Text(
-                    translate('连接'),
-                    style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: MyTheme.accent),
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip: translate('文件传输'),
-                  iconSize: 17,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () =>
-                      connect(context, peer.id, isFileTransfer: true),
-                  icon: const Icon(Icons.folder_outlined),
-                ),
-                IconButton(
-                  tooltip: translate('终端'),
-                  iconSize: 17,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => connect(context, peer.id, isTerminal: true),
-                  icon: const Icon(Icons.terminal_rounded),
-                ),
-                PopupMenuButton<String>(
-                  tooltip: translate('More'),
-                  icon: const Icon(Icons.more_horiz_rounded, size: 18),
-                  padding: EdgeInsets.zero,
-                  onSelected: (value) =>
-                      _onPeerMenuSelected(context, peer, value),
-                  itemBuilder: (context) => _peerMenuItems(context, peer),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ---------------------------------------------------------- device detail
-
-  Widget _buildDeviceDetail(BuildContext context, Peer peer) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(28, 20, 28, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              getPlatformImage(peer.platform, size: 24),
-              const SizedBox(width: 10),
+              const SizedBox(width: 11),
+              // Name + formatted ID
               Expanded(
-                child: Text(
-                  _peerName(peer),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.w700),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _peerName(peer),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      formatID(peer.id),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFamily: 'WorkSans',
+                        color: _mutedText(context),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              _onlineBadge(peer.online),
-              const SizedBox(width: 12),
-              Text(
-                formatID(peer.id),
-                style: TextStyle(fontSize: 13, color: _mutedText(context)),
+              // Subtle quick actions
+              IconButton(
+                tooltip: translate('文件传输'),
+                iconSize: 16,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                color: _mutedText(context),
+                onPressed: () =>
+                    connect(context, peer.id, isFileTransfer: true),
+                icon: const Icon(Icons.folder_outlined),
               ),
               IconButton(
-                tooltip: translate('Settings'),
-                icon: Icon(Icons.more_vert_outlined,
-                    size: 20, color: _mutedText(context)),
-                onPressed: DesktopTabPage.onAddSetting,
+                tooltip: translate('终端'),
+                iconSize: 16,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                color: _mutedText(context),
+                onPressed: () => connect(context, peer.id, isTerminal: true),
+                icon: const Icon(Icons.terminal_rounded),
+              ),
+              PopupMenuButton<String>(
+                tooltip: translate('More'),
+                icon: Icon(Icons.more_vert_rounded,
+                    size: 16, color: _mutedText(context)),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                onSelected: (value) =>
+                    _onPeerMenuSelected(context, peer, value),
+                itemBuilder: (context) => _peerMenuItems(context, peer),
               ),
             ],
           ),
-          const SizedBox(height: 18),
-          _buildPreviewCard(context, peer),
-        ],
-      ),
-    );
-  }
-
-  Widget _onlineBadge(bool online) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: online
-            ? const Color(0xFF22C55E).withOpacity(0.14)
-            : const Color(0xFF94A3B8).withOpacity(0.18),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: online
-                  ? const Color(0xFF22C55E)
-                  : const Color(0xFF94A3B8),
-            ),
-          ),
-          const SizedBox(width: 5),
-          Text(
-            translate(online ? '在线' : '离线'),
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: online
-                  ? const Color(0xFF16A34A)
-                  : const Color(0xFF64748B),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPreviewCard(BuildContext context, Peer peer) {
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _cardBorder(context)),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
-        child: Column(
-          children: [
-            InkWell(
-              onTap: () => connect(context, peer.id),
-              child: Container(
-                height: 230,
-                width: double.infinity,
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      Color(0xFF3B82F6),
-                      Color(0xFF2563EB),
-                      Color(0xFF1E40AF),
-                    ],
-                  ),
-                ),
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 24, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.16),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: Colors.white.withOpacity(0.3)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          translate('进入桌面'),
-                          style: const TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white),
-                        ),
-                        const SizedBox(width: 10),
-                        const Icon(Icons.arrow_forward_rounded,
-                            color: Colors.white, size: 21),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Container(
-              color: _cardBg(context),
-              child: Row(
-                children: _buildActionItems(context, peer),
-              ),
-            ),
-          ],
         ),
       ),
     );
-  }
-
-  List<Widget> _buildActionItems(BuildContext context, Peer peer) {
-    final actions = <(IconData, String, VoidCallback)>[
-      (
-        Icons.folder_outlined,
-        translate('文件传输'),
-        () => connect(context, peer.id, isFileTransfer: true),
-      ),
-      (
-        Icons.play_circle_outlined,
-        translate('观看模式'),
-        () => _connectViewOnly(context, peer),
-      ),
-      (
-        Icons.terminal_rounded,
-        translate('终端'),
-        () => connect(context, peer.id, isTerminal: true),
-      ),
-      if (peer.platform != kPeerPlatformAndroid)
-        (
-          Icons.settings_ethernet_outlined,
-          translate('端口映射'),
-          () => connect(context, peer.id, isTcpTunneling: true),
-        ),
-    ];
-    final items = <Widget>[];
-    for (var i = 0; i < actions.length; i++) {
-      if (i > 0) {
-        items.add(Container(
-            width: 1, height: 24, color: _cardBorder(context)));
-      }
-      final action = actions[i];
-      items.add(Expanded(
-        child: InkWell(
-          onTap: action.$3,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 15),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(action.$1, size: 19, color: MyTheme.accent),
-                const SizedBox(width: 7),
-                Text(action.$2, style: const TextStyle(fontSize: 13.5)),
-              ],
-            ),
-          ),
-        ),
-      ));
-    }
-    items.add(Container(width: 1, height: 24, color: _cardBorder(context)));
-    items.add(
-      SizedBox(
-        width: 60,
-        child: PopupMenuButton<String>(
-          tooltip: translate('More'),
-          icon: const Icon(Icons.more_horiz_rounded, size: 20),
-          onSelected: (value) => _onPeerMenuSelected(context, peer, value),
-          itemBuilder: (context) => _peerMenuItems(context, peer),
-        ),
-      ),
-    );
-    return items;
   }
 
   List<PopupMenuEntry<String>> _peerMenuItems(
@@ -1232,6 +690,14 @@ class _UuHomeViewState extends State<UuHomeView> {
     final isFav =
         gFFI.favoritePeersModel.peers.any((p) => p.id == peer.id);
     return [
+      PopupMenuItem(
+        value: 'connect',
+        child: Text(translate('Connect')),
+      ),
+      PopupMenuItem(
+        value: 'view_only',
+        child: Text(translate('观看模式')),
+      ),
       PopupMenuItem(
         value: 'view_camera',
         child: Text(translate('View camera')),
@@ -1267,6 +733,12 @@ class _UuHomeViewState extends State<UuHomeView> {
   Future<void> _onPeerMenuSelected(
       BuildContext context, Peer peer, String value) async {
     switch (value) {
+      case 'connect':
+        connect(context, peer.id);
+        break;
+      case 'view_only':
+        await _connectViewOnly(context, peer);
+        break;
       case 'view_camera':
         connect(context, peer.id, isViewCamera: true);
         break;
