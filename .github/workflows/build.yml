@@ -369,7 +369,9 @@ jobs:
   # ---------------------------------------------------------------------------
   # macOS arm64, adapted from official build-for-macOS (aarch64).
   # Removed: codesign cert import, notarization, signed dmg, release publish.
-  # The produced dmg is unsigned.
+  # The produced dmg is unsigned (ad-hoc re-sign only, see the macOS job:
+  # uniform ad-hoc identity so the bundle launches; quarantine flag still
+  # needs clearing on first install).
   # ---------------------------------------------------------------------------
   build-macos:
     name: build-macos (aarch64)
@@ -512,13 +514,41 @@ jobs:
           echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
 
+      # 2026-12-08: uniform ad-hoc re-sign of the whole bundle before packaging.
+      # The CI build produces components signed with mismatched ad-hoc identities
+      # (main binary vs FlutterMacOS.framework), which makes dyld refuse to load
+      # the app at launch ("damaged" / silent crash, verified on run #3's dmg).
+      # Re-signing everything with one ad-hoc identity fixes the launch; the
+      # user still needs `xattr -dr com.apple.quarantine` on first install
+      # because the dmg carries no Apple Developer ID signature/notarization.
+      - name: ad-hoc re-sign app bundle (uniform identity)
+        working-directory: rustdesk
+        run: |
+          APP="./flutter/build/macos/Build/Products/Release/RustDesk.app"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep "$APP"
+
+      # Put the first-run helper next to the .app inside the dmg: the script
+      # clears the quarantine flag and re-applies the uniform ad-hoc
+      # signature on the user's machine, then opens the app (see
+      # first-run.command and 说明.txt in the wrapper repo root).
+      - name: Stage dmg extras (first-run helper)
+        shell: bash
+        working-directory: rustdesk
+        run: |
+          mkdir -p ./dmg-stage
+          cp -R ./flutter/build/macos/Build/Products/Release/RustDesk.app ./dmg-stage/
+          cp ../first-run.command "../说明.txt" ./dmg-stage/
+          chmod +x ./dmg-stage/first-run.command
+          ls -la ./dmg-stage
+
       - name: create unsigned dmg
         working-directory: rustdesk
         run: |
           CREATE_DMG="$(command -v create-dmg)"
           CREATE_DMG="$(readlink -f "$CREATE_DMG")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
-          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-aarch64.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-aarch64.dmg ./dmg-stage
 
       - name: Upload macOS artifacts (port-prediction)
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
