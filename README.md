@@ -64,11 +64,9 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 细节（含日志判读点）见主说明 `README-BUILD.md`（在交付方工作区 `rustdesk-poc/` 下），
 这里不重复。
 
-## 已知限制
+## 已知限制与代理说明
 
-- **喷洒步长固定为 1**：精确步长字段在 hbb_common 子模块的 proto 里，包装构建用的是
-  官方 stock 子模块、传不过去，控制端回退步长 1 喷洒——正好覆盖实测到的 +1 顺序
-  分配 NAT；步长不是 1 的 NAT 预测会不准。
-- **对称 ↔ 对称仍可能失败**：本阶段只有控制端单向喷洒，被控端反向喷洒（双端对撞）
-  是第二阶段，未包含；两端都是严格对称/过滤型 NAT 时仍可能回落中继。
-- 与自建 hbbs 配合时 stock hbbs 行为不变，无需改服务端。
+- **严格大跨度对称 NAT 无法靠端口预测打通**：本补丁适合 Cone ↔ Cone、Cone ↔ Symmetric（双向）以及小步长顺序分配 NAT；如果两端都是大跨度随机端口对称 NAT / 严格 Port-Restricted CGNAT，物理上无法靠预测端口打通，客户端会在 **3~5 秒短窗口超时后快速回落中继**，不会长时间转圈。
+- **自建 `hbbs` 要求**：官方开源 `hbbs` 1.1.16 默认不响应 UDP `TestNatRequest` 且不透传 `udp_port`，需配合支持 UDP 打洞信令的 `hbbs`；且 `hbbs` 不宜与被控端同处一个家庭内网（否则 Hairpin NAT 会导致 `hbbs` 观测到内网回流端口而非真实 WAN 端口）。
+- **默认关闭 WebRTC**：自建 `hbbs` 不支持 1.5.x WebRTC 加密信令，因此本构建默认仅开启 `enable-udp-punch`、`enable-ipv6-punch`、`enable-port-prediction`，避免每次白等 18 秒 WebRTC 超时。
+- **开代理软件时**：RustDesk 仅识别内置 SOCKS5 代理（开启后会自动禁用 UDP 打洞并走中继）；若使用 Clash / Shadowrocket 等 TUN 代理，请将 `hbbs`/`hbbr` 域名和端口加入 TUN 绕过（`tun-excluded-routes` / 进程直连），或在 `RustDesk_local.toml` 中设置 `disable-udp = 'Y'`。

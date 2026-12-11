@@ -1150,7 +1150,11 @@ impl RendezvousMediator {
         let relay_v4 = (symmetric && !port_prediction)
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
+        let punch_udp = !relay_v4
+            && ph.udp_port > 0
+            && !crate::is_udp_disabled()
+            && !Config::is_proxy()
+            && !use_ws();
         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
@@ -1204,9 +1208,12 @@ impl RendezvousMediator {
             // above) and the controller always assumes a step of 1.
             ..Default::default()
         };
-        if ph.udp_port > 0 {
+        if ph.udp_port > 0 && punch_udp {
             peer_addr.set_port(ph.udp_port as u16);
-            let spray = port_prediction && symmetric;
+            // Spray whenever either side is SYMMETRIC or still UNKNOWN_NAT.
+            let spray = port_prediction
+                && (ph.nat_type.enum_value() != Ok(NatType::ASYMMETRIC)
+                    || Config::get_nat_type() != NatType::ASYMMETRIC as i32);
             let max_time = if spray {
                 Duration::from_millis(crate::get_port_prediction_timeout_ms())
             } else {
@@ -1590,7 +1597,7 @@ async fn udp_nat_listen_predicted(
             crate::punch_udp_predicted(socket.clone(), peer_addr, true, spray, max_time).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
+            Duration::from_millis(3000),
             init_packet,
         )
         .await?;
@@ -1623,7 +1630,7 @@ async fn udp_nat_listen(
         let init_packet = crate::punch_udp(socket.clone(), true).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
+            Duration::from_millis(3000),
             init_packet,
         )
         .await?;

@@ -1408,10 +1408,11 @@ pub fn get_port_prediction_enabled() -> bool {
 }
 
 pub fn get_port_prediction_timeout_ms() -> u64 {
+    get_local_option(keys::OPTION_ENABLE_PORT_PREDICTION);
     get_local_option(keys::OPTION_PORT_PREDICTION_TIMEOUT_MS)
         .parse::<u64>()
         .unwrap_or(5000)
-        .clamp(1000, 30_000)
+        .clamp(2000, 5000)
 }
 
 // The NAT port allocation step measured by the extended NAT test in
@@ -1423,14 +1424,11 @@ pub fn get_nat_port_step() -> i32 {
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
-        // Zero-config PoC build: default these punch transports to on even
-        // on self-hosted servers (upstream forces "N" here when the
-        // rendezvous server is not public). An explicit "N" in the config
-        // still disables; this only changes the unset default.
+    if key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_IPV6_PUNCH {
+        // Zero-config PoC build: default UDP/IPv6 punch to on even on
+        // self-hosted servers. WebRTC is intentionally NOT forced on here
+        // because open-source hbbs does not support 1.5.x encrypted WebRTC
+        // signalling and stalls for 18s before falling back.
         if v.is_empty() {
             return "Y".to_owned();
         }
@@ -3079,18 +3077,39 @@ pub async fn punch_udp(
 }
 
 /// Build prioritized predicted destination ports around `base` for symmetric
-/// NAT hole punching:
-/// 1. Near positive offsets (`+1..=+16`) — most sequential allocators hit here first.
-/// 2. Near negative offsets (`-1..=-8`) — decrementing allocators / jitter.
-/// 3. Wider positive offsets (`+17..=+128`) — higher concurrency or step > 1.
-/// 4. Wider negative offsets (`-9..=-16`).
+/// NAT hole punching (capped at 84 ports to avoid IDS port-scan triggers and
+/// excessive NAT table churn):
+/// 1. Multiples of local measured `nat_port_step` (if > 1)
+/// 2. Near positive offsets (`+1..=+16`)
+/// 3. Near negative offsets (`-1..=-4`)
+/// 4. Wider positive offsets (`+17..=+64`)
 fn build_predicted_addrs(peer_addr: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
     let base = peer_addr.port() as i32;
-    let mut offsets: Vec<i32> = Vec::with_capacity(144);
-    offsets.extend(1..=16);
-    offsets.extend((-8..=-1).rev());
-    offsets.extend(17..=128);
-    offsets.extend((-16..=-9).rev());
+    let step = get_nat_port_step();
+    let mut offsets: Vec<i32> = Vec::with_capacity(84);
+    if step > 1 {
+        for k in 1..=16 {
+            let d = step * k;
+            if d <= 64 {
+                offsets.push(d);
+            }
+        }
+    }
+    for d in 1..=16 {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
+    for d in (-4..=-1).rev() {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
+    for d in 17..=64 {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
 
     let mut addrs = Vec::with_capacity(offsets.len());
     for delta in offsets {
@@ -3212,13 +3231,17 @@ pub async fn punch_udp_predicted(
                     hbb_common::sleep(0.01).await;
                 }
                 Ok((n, src_addr)) => {
-                    // Only accept packets from the expected peer IP (blocks stale
-                    // hbbs/STUN replies or unrelated traffic).
-                    if src_addr.ip() != peer_addr.ip() {
-                        continue;
-                    }
+                    let same_ip = src_addr.ip() == peer_addr.ip();
                     let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    // PUNCH_ACK carries our 64-bit random `tid`, so it is
+                    // cryptographically bound to this session even across
+                    // multi-egress CGNAT / proxy IPs.
                     if ack == Some(tid) {
+                        if !same_ip {
+                            log::info!(
+                                "UDP predicted punch accepted multi-egress ACK: base={peer_addr} -> actual={src_addr}"
+                            );
+                        }
                         locked_peer = Some(src_addr);
                         if !listen {
                             log::info!(
@@ -3230,21 +3253,27 @@ pub async fn punch_udp_predicted(
                         }
                         acked = true;
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                        // Accept probe from expected IP, or from a different
+                        // egress IP if we haven't locked onto the expected IP yet.
+                        let allow_probe = same_ip || locked_peer.is_none();
+                        if !allow_probe {
+                            continue;
+                        }
                         if locked_peer != Some(src_addr) {
                             log::info!(
-                                "UDP predicted punch locked peer port: base={peer_addr} -> actual={src_addr}"
+                                "UDP predicted punch locked peer addr: base={peer_addr} -> actual={src_addr} (same_ip={same_ip})"
                             );
                             locked_peer = Some(src_addr);
                         }
                         probes_seen += 1;
                         socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), src_addr).await.ok();
-                        // Immediately probe back on the discovered port so the peer
+                        // Immediately probe back on the discovered addr so the peer
                         // can ACK without waiting for the next timer tick.
                         if !acked {
                             socket.send_to(&probe, src_addr).await.ok();
                             probes_sent += 1;
                         }
-                    } else if ack.is_none() && n > 0 {
+                    } else if ack.is_none() && n > 0 && (same_ip || locked_peer == Some(src_addr)) {
                         log::info!(
                             "UDP predicted punch confirmed by {n} bytes of peer data from {src_addr} (base={peer_addr}) in {:?}, {probes_sent} probes sent",
                             tm.elapsed()

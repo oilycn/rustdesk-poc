@@ -499,7 +499,12 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if crate::get_udp_punch_enabled()
+            && !crate::is_udp_disabled()
+            && !Config::is_proxy()
+            && !use_ws()
+            && !interface.is_force_relay()
+        {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -1489,15 +1494,16 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
-            let spray = !is_local
-                && crate::get_port_prediction_enabled()
-                && (peer_nat_type == NatType::SYMMETRIC
-                    || my_nat_type == NatType::SYMMETRIC as i32);
+            // Enable port prediction whenever either side is SYMMETRIC or not
+            // yet classified (UNKNOWN_NAT startup race), regardless of `is_local`
+            // (which can false-positive behind shared CGNAT/proxy egress).
+            let spray = crate::get_port_prediction_enabled()
+                && (peer_nat_type != NatType::ASYMMETRIC
+                    || my_nat_type != NatType::ASYMMETRIC as i32);
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ) =
-                        udp_nat_connect_predicted(udp_socket_nat, peer, spray, connect_timeout)
-                            .await?;
+                        udp_nat_connect_predicted(udp_socket_nat, peer, spray).await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -5591,16 +5597,28 @@ async fn udp_nat_connect_predicted(
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
     spray: bool,
-    ms_timeout: u64,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
-    let max_time = Duration::from_millis(ms_timeout.max(3000));
-    crate::punch_udp_predicted(socket.clone(), peer_addr, false, spray, max_time)
-        .await
-        .map_err(|err| {
-            log::debug!("{err}");
-            anyhow!(err)
-        })?;
-    let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
+    // Use the exact same short punch window as the controlled side (3s normal,
+    // up to 5s when spraying) so we never hang for the 18s CONNECT_TIMEOUT
+    // before falling back to relay.
+    let punch_ms = if spray {
+        crate::get_port_prediction_timeout_ms()
+    } else {
+        3000
+    };
+    crate::punch_udp_predicted(
+        socket.clone(),
+        peer_addr,
+        false,
+        spray,
+        Duration::from_millis(punch_ms),
+    )
+    .await
+    .map_err(|err| {
+        log::debug!("{err}");
+        anyhow!(err)
+    })?;
+    let res = KcpStream::connect(socket, Duration::from_millis(3000))
         .await
         .map_err(|err| {
             log::debug!("{err}");
