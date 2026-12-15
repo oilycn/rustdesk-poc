@@ -10,10 +10,11 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 ## 补丁内容
 
 一句话：
-1. **完整 NAT 打洞增强**：
-   - 零配置默认开启 `enable-udp-punch`、`enable-ipv6-punch`、`enable-webrtc`、`enable-port-prediction`（自建 hbbs 同样生效，仅显式设为 `'N'` 才关闭）；
-   - **未连接态 UDP 打洞 + 双向端口预测 + 动态锁端口**：控制端与被控端在打洞握手期间保持 `UdpSocket` 未连接，使用 `send_to` 分批向预测端口（`+1..+128` 与 `-1..-16`）发送真正的 `PUNCH_PROBE` 包，并用 `recv_from` 接收对端任意映射端口发来的合法探测/回包，锁定真实对端端口后再 `connect()` 交给 `KcpStream`，完整支持 **Cone ↔ Cone**、**Cone ↔ Symmetric（双向）** 与 **顺序分配 Symmetric ↔ Symmetric**；
-   - 放宽双端对称 NAT 场景的打洞超时窗口（默认 5 秒），避免过早回落中继。
+1. **完整 NAT 打洞与代理兼容增强**：
+   - 零配置默认开启 `enable-udp-punch`、`enable-ipv6-punch`、`enable-port-prediction`（默认关闭 `enable-webrtc`，避免老旧或不支持 WebRTC 加密信令的自建 `hbbs` 每次白等 18 秒）；
+   - **真实 UDP NAT 步长采样 + 两阶段渐进式 UDP 打洞（Phase 1 顺序预测 + Phase 2 32-Socket 生日攻击并发探测）**：控制端与被控端前 450ms 保持单 socket 零开销预测打洞（覆盖 `+1..+64` 与 `-1..-4` 及实测 UDP `nat-port-step` 倍数），若仍未连通自动升级为 32 个临时 UDP socket 并发探测并动态锁定首个有效端口后 `connect()` 交给 `KcpStream`，大幅提升跨网及非对称/顺序对称 NAT 连通率；
+   - **TUN / Fake-IP 透明代理兼容与全路径快速兜底**：自动识别 Shadowrocket / Clash / Surge 等 TUN 虚拟代理网段（`198.18.0.0/15`），禁用会被代理伪造 `SYN-ACK` 的 TCP 打洞与纯 TCP 备用腿；同时为所有直连传输（TCP/UDP/IPv6/WebRTC）的 `secure_connection` 握手加上 5 秒超时与统一 Relay 回落，彻底修复开代理时因 `Reset by the peer(36)` 直接报错断连的问题。
+   - 统一短超时窗口（常规 3 秒、预测打洞最多 5 秒），直连失败快速切中继，不再死等 18 秒。
 2. **CrossDesk 风格桌面 UI**：
    - 清爽冰蓝浅色 / 深石板暗色主题 + 科技蓝主色（`#2563EB`）；
    - 主页采用 CrossDesk 经典的「左本机桌面 + 右远程连接」双栏布局；
@@ -69,4 +70,4 @@ Windows 可能弹 SmartScreen，macOS 需要右键打开或在「系统设置 �
 - **严格大跨度对称 NAT 无法靠端口预测打通**：本补丁适合 Cone ↔ Cone、Cone ↔ Symmetric（双向）以及小步长顺序分配 NAT；如果两端都是大跨度随机端口对称 NAT / 严格 Port-Restricted CGNAT，物理上无法靠预测端口打通，客户端会在 **3~5 秒短窗口超时后快速回落中继**，不会长时间转圈。
 - **自建 `hbbs` 要求**：官方开源 `hbbs` 1.1.16 默认不响应 UDP `TestNatRequest` 且不透传 `udp_port`，需配合支持 UDP 打洞信令的 `hbbs`；且 `hbbs` 不宜与被控端同处一个家庭内网（否则 Hairpin NAT 会导致 `hbbs` 观测到内网回流端口而非真实 WAN 端口）。
 - **默认关闭 WebRTC**：自建 `hbbs` 不支持 1.5.x WebRTC 加密信令，因此本构建默认仅开启 `enable-udp-punch`、`enable-ipv6-punch`、`enable-port-prediction`，避免每次白等 18 秒 WebRTC 超时。
-- **开代理软件时**：RustDesk 仅识别内置 SOCKS5 代理（开启后会自动禁用 UDP 打洞并走中继）；若使用 Clash / Shadowrocket 等 TUN 代理，请将 `hbbs`/`hbbr` 域名和端口加入 TUN 绕过（`tun-excluded-routes` / 进程直连），或在 `RustDesk_local.toml` 中设置 `disable-udp = 'Y'`。
+- **开代理软件时**：除了内置 SOCKS5 代理外，本版本已自动兼容 Shadowrocket / Clash / Surge 等 `198.18.0.0/15` TUN 透明代理（直连握手失败或被代理 `RST` 后会在 5 秒内自动切回 `hbbr` 中继保证可用）；若希望开代理时仍走 P2P 直连，可将 `hbbs`/`hbbr` 域名和目标公网段加入 `tun-excluded-routes` 或按进程排除 `RustDesk`。

@@ -496,6 +496,7 @@ impl Client {
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
+        let mut tun_proxy_detected = false;
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
@@ -506,6 +507,13 @@ impl Client {
             && !interface.is_force_relay()
         {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+                if crate::is_tun_proxy_addr(addr) {
+                    log::info!(
+                        "TUN/Fake-IP proxy detected ({}), skipping TCP-only fallback leg",
+                        addr
+                    );
+                    tun_proxy_detected = true;
+                }
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
                 let socket_cloned = socket.clone();
@@ -563,6 +571,7 @@ impl Client {
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
         if interface.is_force_relay()
+            || tun_proxy_detected
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
@@ -934,7 +943,15 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let tun_proxy = crate::is_tun_proxy_addr(my_addr);
+        if tun_proxy {
+            log::info!(
+                "TUN proxy local addr {} detected, disabling TCP hole punch to prevent fake SYN-ACK",
+                my_addr
+            );
+        }
+        let allow_tcp_punch =
+            !tun_proxy && tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1477,13 +1494,16 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        if !is_local && !relay_server.is_empty() {
+            connect_timeout = connect_timeout.min(crate::get_port_prediction_timeout_ms());
+        }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
-        if allow_tcp_punch {
+        if allow_tcp_punch && !crate::is_tun_proxy_addr(local_addr) {
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
                 async move {
@@ -1558,7 +1578,7 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
@@ -1603,15 +1623,32 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let res = if direct && !relay_server.is_empty() {
+            match timeout(
+                5000,
+                Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("{typ} direct secure handshake timed out")),
+            }
+        } else {
+            Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await
+        };
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+            Err(e) if direct && !relay_server.is_empty() => {
+                // Any direct transport (TCP/UDP/IPv6/WebRTC) that fails or stalls
+                // during identity/key handshake (e.g. a TUN proxy faking SYN-ACK
+                // then resetting after 5s) falls back to a freshly coordinated relay.
+                log::warn!(
+                    "{} direct secure handshake failed ({}), falling back to relay",
+                    typ,
+                    e
+                );
                 drop(webrtc_guard.take());
+                kcp = None;
                 match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
@@ -1643,7 +1680,8 @@ impl Client {
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
                         bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            "{} direct secure failed ({}); relay fallback also failed: {}",
+                            typ,
                             e,
                             relay_e
                         );
@@ -5606,8 +5644,8 @@ async fn udp_nat_connect_predicted(
     } else {
         3000
     };
-    crate::punch_udp_predicted(
-        socket.clone(),
+    let (winning_socket, _) = crate::punch_udp_predicted(
+        socket,
         peer_addr,
         false,
         spray,
@@ -5618,7 +5656,7 @@ async fn udp_nat_connect_predicted(
         log::debug!("{err}");
         anyhow!(err)
     })?;
-    let res = KcpStream::connect(socket, Duration::from_millis(3000))
+    let res = KcpStream::connect(winning_socket, Duration::from_millis(3000))
         .await
         .map_err(|err| {
             log::debug!("{err}");

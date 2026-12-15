@@ -1243,6 +1243,27 @@ impl RendezvousMediator {
         let mut socket = {
             let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
+            if crate::is_tun_proxy_addr(local_addr) {
+                log::info!(
+                    "TUN proxy local addr {} detected on controlled side, falling back to relay instead of TCP punch",
+                    local_addr
+                );
+                drop(socket);
+                let uuid = Uuid::new_v4().to_string();
+                return self
+                    .create_relay(
+                        msg_punch.socket_addr.into(),
+                        msg_punch.relay_server,
+                        uuid,
+                        server,
+                        true,
+                        true,
+                        msg_punch.socket_addr_v6,
+                        msg_punch.webrtc_sdp_answer,
+                        meta,
+                    )
+                    .await;
+            }
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
             // `local_addr` itself is shared, not exclusive - every socket here binds it with the
@@ -1593,10 +1614,10 @@ async fn udp_nat_listen_predicted(
         // external port shifted from `peer_addr.port()` are not dropped by the
         // kernel. `punch_udp_predicted` connects `socket` to the actual peer
         // address once the handshake succeeds.
-        let init_packet =
-            crate::punch_udp_predicted(socket.clone(), peer_addr, true, spray, max_time).await?;
+        let (winning_socket, init_packet) =
+            crate::punch_udp_predicted(socket, peer_addr, true, spray, max_time).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
-            socket,
+            winning_socket,
             Duration::from_millis(3000),
             init_packet,
         )
