@@ -654,6 +654,23 @@ impl Client {
     /// milliseconds. Unparseable, zero or negative all mean "unset", so clearing the field
     /// restores the default instead of collapsing the delay and handing every race to the
     /// relay.
+    /// Hedged relay: how long direct attempts run alone before a relay
+    /// request starts in parallel (KuKu-style concurrent route racing, adapted
+    /// to prefer-P2P). The old flow waited out the whole direct timeout —
+    /// 5s for a symmetric peer with port prediction — and only then began the
+    /// relay handshake serially, so a doomed punch cost the full window plus
+    /// relay setup. With hedging, the relay is usually ready the moment the
+    /// direct window closes; a direct result still wins if it lands within a
+    /// short grace after the relay. `relay-hedge-delay-ms` tunes it, 0
+    /// disables hedging and restores the serial flow.
+    fn relay_hedge_delay_ms() -> u64 {
+        LocalConfig::get_option(keys::OPTION_RELAY_HEDGE_DELAY_MS)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(1500)
+            .min(10_000)
+    }
+
     fn relay_fallback_delay_ms() -> u64 {
         match LocalConfig::get_option(keys::OPTION_RELAY_FALLBACK_DELAY)
             .trim()
@@ -1564,24 +1581,99 @@ impl Client {
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
-        let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
-            (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
-                )
-                .await
+        let direct_fut = async move {
+            match (webrtc_fut, direct_futures.is_empty()) {
+                (Some(webrtc_fut), false) => {
+                    race_transports_prefer_webrtc(
+                        webrtc_fut,
+                        direct_futures,
+                        Self::relay_fallback_delay_ms(),
+                        |r| r.3,
+                    )
+                    .await
+                }
+                (Some(webrtc_fut), true) => webrtc_fut.await,
+                (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+                (None, true) => Err(anyhow!("No direct transport available")),
             }
-            (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
-            (None, true) => Err(anyhow!("No direct transport available")),
+        };
+        // Hedged relay racing: only when a relay exists, direct is allowed,
+        // and the direct window is long enough that serial fallback would be
+        // felt (symmetric peer / port-prediction window). LAN and quick
+        // asymmetric punches keep the old serial flow untouched.
+        let hedge_ms = Self::relay_hedge_delay_ms();
+        let hedge_eligible = hedge_ms > 0
+            && !relay_server.is_empty()
+            && !interface.is_force_relay()
+            && !is_local
+            && connect_timeout >= 3000;
+        let mut hedged_relay: Option<Stream> = None;
+        let direct_result = if hedge_eligible {
+            tokio::pin!(direct_fut);
+            tokio::select! {
+                res = &mut direct_fut => res,
+                _ = tokio::time::sleep(Duration::from_millis(hedge_ms)) => {
+                    log::info!(
+                        "relay hedge: direct still pending after {}ms, requesting relay in parallel",
+                        hedge_ms
+                    );
+                    let switch_code = interface.get_switch_code();
+                    let relay_fut = Self::request_relay(
+                        peer_id,
+                        relay_server.to_owned(),
+                        rendezvous_server,
+                        !signed_id_pk.is_empty(),
+                        key,
+                        token,
+                        conn_type,
+                        &switch_code,
+                    );
+                    tokio::pin!(relay_fut);
+                    tokio::select! {
+                        res = &mut direct_fut => res,
+                        relay_res = &mut relay_fut => {
+                            match relay_res {
+                                Ok(relay_conn) => {
+                                    // Relay is ready first; give a direct punch
+                                    // a short grace to still win, then commit.
+                                    match tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        &mut direct_fut,
+                                    )
+                                    .await
+                                    {
+                                        Ok(res @ Ok(_)) => {
+                                            log::info!("relay hedge: direct won within grace, dropping hedged relay");
+                                            res
+                                        }
+                                        _ => {
+                                            log::info!("relay hedge: committing hedged relay");
+                                            hedged_relay = Some(relay_conn);
+                                            Err(anyhow!("direct superseded by hedged relay"))
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::info!("relay hedge: hedged relay failed ({e}), waiting for direct");
+                                    direct_fut.await
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            direct_fut.await
         };
         let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
+        if let Some(relay_conn) = hedged_relay.take() {
+            conn = Ok(relay_conn);
+            typ = "Relay";
+            direct = false;
+        }
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
         }
